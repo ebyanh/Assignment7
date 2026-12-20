@@ -1,0 +1,117 @@
+name: Recipe App CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+          cache: 'npm'
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Install backend dependencies
+        run: npm ci
+        working-directory: backend
+
+      - name: Install frontend dependencies
+        run: npm ci
+        working-directory: frontend
+
+      - name: Run backend tests
+        run: npm test
+        working-directory: backend
+
+      - name: Run frontend tests
+        run: npm test
+        working-directory: frontend
+
+  deploy:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+
+    env:
+      PROJECT_ID: ${{ secrets.ASSIGNMENT7_PROJECT_ID }}
+      GCP_REGION: ${{ secrets.GCP_REGION }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          credentials_json: ${{ secrets.ASSIGNMENT_7_KEY }}
+          project_id: ${{ env.PROJECT_ID }}
+
+      - name: Set up Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ env.PROJECT_ID }}
+
+      - name: Configure Docker for Google Cloud
+        run: gcloud auth configure-docker gcr.io
+
+      - name: Build and push backend image
+        run: |
+          docker build -t gcr.io/${PROJECT_ID}/recipe-backend:${{ github.sha }} ./backend
+          docker push gcr.io/${PROJECT_ID}/recipe-backend:${{ github.sha }}
+
+      - name: Deploy backend to Cloud Run
+        run: |
+          gcloud run deploy recipe-backend \
+            --image gcr.io/${PROJECT_ID}/recipe-backend:${{ github.sha }} \
+            --region ${GCP_REGION} \
+            --platform managed \
+            --allow-unauthenticated \
+            --port 5000 \
+            --memory 512Mi \
+            --cpu 1
+
+      - name: Get backend URL
+        id: backend-url
+        run: |
+          BACKEND_URL=$(gcloud run services describe recipe-backend \
+            --region ${GCP_REGION} \
+            --format='value(status.url)')
+          echo "url=${BACKEND_URL}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push frontend image
+        run: |
+          docker build \
+            --build-arg VITE_API_URL=${{ steps.backend-url.outputs.url }} \
+            -t gcr.io/${PROJECT_ID}/recipe-frontend:${{ github.sha }} \
+            ./frontend
+          docker push gcr.io/${PROJECT_ID}/recipe-frontend:${{ github.sha }}
+
+      - name: Deploy frontend to Cloud Run
+        run: |
+          gcloud run deploy recipe-frontend \
+            --image gcr.io/${PROJECT_ID}/recipe-frontend:${{ github.sha }} \
+            --region ${GCP_REGION} \
+            --platform managed \
+            --allow-unauthenticated \
+            --port 80 \
+            --memory 512Mi \
+            --cpu 1
+
+      - name: Get deployed URLs
+        run: |
+          BACKEND_URL=$(gcloud run services describe recipe-backend --region ${GCP_REGION} --format='value(status.url)')
+          FRONTEND_URL=$(gcloud run services describe recipe-frontend --region ${GCP_REGION} --format='value(status.url)')
+          echo "Backend URL: ${BACKEND_URL}"
+          echo "Frontend URL: ${FRONTEND_URL}"
